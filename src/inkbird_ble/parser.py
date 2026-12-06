@@ -1080,7 +1080,14 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         changed_manufacturer_data = self.changed_manufacturer_data(
             service_info, excludes
         )
-        if sum(1 for key in manufacturer_data if key not in MANUFACTURER_DATA_ID_EXCLUDES) > 1:
+        if (
+            sum(
+                1
+                for key in manufacturer_data
+                if key not in MANUFACTURER_DATA_ID_EXCLUDES
+            )
+            > 1
+        ):
             # Models that put the reading in the manufacturer ID collect one
             # key per reading. Several keys mean the device has broadcast
             # readings, so a missing decode here is not a reason to poll.
