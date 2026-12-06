@@ -656,6 +656,10 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         self._device_type = try_parse_model(device_type)
         # Last time we got a full update from ADV data
         self._last_full_update = 0.0
+        # True once the merged advertisement data holds more than one reading
+        # key: the device broadcasts its readings, even if none could be
+        # decoded yet (see _start_update).
+        self._adv_readings_seen = False
         self._notify_task: asyncio.Task[None] | None = None
         self._running = True
         self._device_data = device_data.copy() if device_data else {}
@@ -1076,6 +1080,14 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         changed_manufacturer_data = self.changed_manufacturer_data(
             service_info, excludes
         )
+        if sum(1 for key in manufacturer_data if key not in MANUFACTURER_DATA_ID_EXCLUDES) > 1:
+            # Models that put the reading in the manufacturer ID collect one
+            # key per reading. Several keys mean the device has broadcast
+            # readings, so a missing decode here is not a reason to poll.
+            # After a restart the first advertisement from each source has no
+            # previous data to diff against, so nothing decodes until a
+            # reading key appears that was never seen before.
+            self._adv_readings_seen = True
         if not changed_manufacturer_data:
             return
         if service_info.raw is None and len(changed_manufacturer_data) > 1:
@@ -1118,7 +1130,7 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             poll_needed = last_poll is None or last_poll > MIN_POLL_INTERVAL
         else:
             poll_needed = (
-                not self._last_full_update
+                not (self._last_full_update or self._adv_readings_seen)
                 or (monotonic_time_coarse() - service_info.time) > MIN_POLL_INTERVAL
             )
         _LOGGER.debug("Poll needed for INKBIRD device %s: %s", self.name, poll_needed)
