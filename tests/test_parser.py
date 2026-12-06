@@ -742,6 +742,67 @@ def test_ibs_p01b_ffff_humidity_keeps_updating_across_advertisements() -> None:
     assert seen == [4.40, 4.50, 24.05, 43.75]
 
 
+def _ibs_th_restored_service_info(age: float = 0.0) -> BluetoothServiceInfoBleak:
+    """An IBS-TH advertisement as Home Assistant sees it right after a restart.
+
+    The reading is the manufacturer ID, so the merged manufacturer data holds
+    one key per reading seen before the restart. The raw advertisement carries
+    only flags and the service UUID; the reading is in the scan response.
+    """
+    service_info = make_bluetooth_service_info(
+        name="sps",
+        manufacturer_data={
+            mfr_id: bytes.fromhex(payload_hex)
+            for mfr_id, payload_hex, _, _ in _IBS_P01B_FFFF_HUMIDITY_ADVS
+        },
+        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
+        address="aa:bb:cc:dd:ee:ff",
+        rssi=-60,
+        service_data={},
+        source="esphome-proxy",
+        raw=bytes.fromhex("0201060302f0ff"),
+    )
+    if not age:
+        return service_info
+    return BluetoothServiceInfoBleak(
+        name=service_info.name,
+        manufacturer_data=service_info.manufacturer_data,
+        service_uuids=service_info.service_uuids,
+        address=service_info.address,
+        rssi=service_info.rssi,
+        service_data=service_info.service_data,
+        source=service_info.source,
+        device=service_info.device,
+        time=monotonic_time_coarse() - age,
+        advertisement=None,
+        connectable=True,
+        tx_power=0,
+        raw=service_info.raw,
+    )
+
+
+def test_ibs_th_advertising_readings_is_not_polled_before_first_decode() -> None:
+    """A sensor that broadcasts readings is not polled just because none decoded yet.
+
+    After a restart nothing decodes until a reading key appears that was never
+    seen before, which can take minutes. Polling meanwhile only produces failed
+    connects.
+    """
+    parser = INKBIRDBluetoothDeviceData(Model.IBS_TH)
+    service_info = _ibs_th_restored_service_info()
+    result = parser.update(service_info)
+    assert _TEMPERATURE_KEY not in result.entity_values
+    assert parser.poll_needed(service_info, None) is False
+
+
+def test_ibs_th_advertising_readings_is_polled_when_advertisements_go_stale() -> None:
+    """Stale advertisements still trigger a poll."""
+    parser = INKBIRDBluetoothDeviceData(Model.IBS_TH)
+    parser.update(_ibs_th_restored_service_info())
+    stale = _ibs_th_restored_service_info(age=MIN_POLL_INTERVAL + 1)
+    assert parser.poll_needed(stale, None) is True
+
+
 @pytest.mark.asyncio
 async def test_ibs_p01b_poll_ffff_humidity_is_not_fitted() -> None:
     """Polling over GATT uses the same decoder, so ``ff ff`` is handled there too."""
