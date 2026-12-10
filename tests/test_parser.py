@@ -1750,8 +1750,8 @@ def test_ith_11_b_corrupt_humidity_dropped():
     )
 
 
-def test_passive_data_needs_polling() -> None:
-    """Test passive data need polling."""
+def test_passive_data_ibs_th_does_not_poll() -> None:
+    """An IBS-TH with no parsed readings yet does not ask for a poll."""
     parser = INKBIRDBluetoothDeviceData(Model.IBS_TH)
     assert parser.device_type == Model.IBS_TH
     service_info = make_bluetooth_service_info(
@@ -1764,7 +1764,7 @@ def test_passive_data_needs_polling() -> None:
         source="local",
     )
     result = parser.update(service_info)
-    assert parser.poll_needed(service_info, None) is True
+    assert parser.poll_needed(service_info, None) is False
     assert parser.name == "IBS-TH EEFF"
     assert result == SensorUpdate(
         title=None,
@@ -1812,7 +1812,9 @@ async def test_passive_polling_ibs_th() -> None:
         source="local",
     )
     parser.update(service_info)
-    assert parser.poll_needed(service_info, None) is True
+    # The IBS-TH no longer requests a poll; the 9-byte decode path is still
+    # exercised by calling async_poll directly.
+    assert parser.poll_needed(service_info, None) is False
     read_gatt_char_mock = AsyncMock(return_value=b"\x09\x09\x00\x04\xe37\x08")
     disconnect_mock = AsyncMock()
     mock_client = MagicMock(
@@ -3488,6 +3490,60 @@ def test_IBS_P02B_never_polls_after_updates() -> None:
     assert parser.poll_needed(service_info, None) is False
 
 
+def test_IBS_TH_never_polls_on_first_sighting() -> None:
+    """IBS-TH (local name ``sps``) must never request a connectable poll.
+
+    Its scan response already carries temperature, humidity and battery; a
+    poll reads only temperature and humidity. After a failed connect attempt,
+    some field units stopped reporting until their power was cycled, as the
+    IBS-P02B did (#116). ``poll_needed`` returns True on first sighting for any
+    polling sensor, so guard that path explicitly.
+    """
+    parser = INKBIRDBluetoothDeviceData(Model.IBS_TH)
+    service_info = make_bluetooth_service_info(
+        name="sps",
+        manufacturer_data={2044: b"\xc7\x12\x00\xc8=V\x06"},
+        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
+        address="aa:bb:cc:dd:ee:ff",
+        rssi=-60,
+        service_data={},
+        source="local",
+    )
+    assert parser.poll_needed(service_info, None) is False
+
+
+def test_IBS_TH_never_polls_when_stale() -> None:
+    """IBS-TH never polls, even when its last advertisement is stale."""
+    parser = INKBIRDBluetoothDeviceData()
+    fresh = make_bluetooth_service_info(
+        name="sps",
+        manufacturer_data={2044: b"\xc7\x12\x00\xc8=V\x06"},
+        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
+        address="aa:bb:cc:dd:ee:ff",
+        rssi=-60,
+        service_data={},
+        source="local",
+    )
+    parser.update(fresh)
+    assert parser.device_type == Model.IBS_TH
+    assert parser.poll_needed(fresh, None) is False
+    stale = BluetoothServiceInfoBleak(
+        name=fresh.name,
+        manufacturer_data=fresh.manufacturer_data,
+        service_uuids=fresh.service_uuids,
+        address=fresh.address,
+        rssi=fresh.rssi,
+        service_data=fresh.service_data,
+        source=fresh.source,
+        device=fresh.device,
+        time=monotonic_time_coarse() - 400.0,
+        advertisement=None,
+        connectable=True,
+        tx_power=0,
+    )
+    assert parser.poll_needed(stale, None) is False
+
+
 def test_iam_t2_detection() -> None:
     """Test IAM-T2 device detection from advertisement data."""
     # Using real data from issue #96
@@ -3797,10 +3853,10 @@ def test_iam_t2_detection_without_name() -> None:
 
 def test_poll_needed_recency_uses_service_info_time() -> None:
     """A stale service_info forces a poll even if the parser updated recently."""
-    parser = INKBIRDBluetoothDeviceData(Model.IBS_TH)
+    parser = INKBIRDBluetoothDeviceData(Model.IBS_TH2)
     service_info = make_bluetooth_service_info(
-        name="sps",
-        manufacturer_data={2096: b"\x0f\x12\x00Z\xc7W\x06"},
+        name="tps",
+        manufacturer_data={2248: b"\x84\x14\x00\x88\x99d\x06"},
         service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
         address="aa:bb:cc:dd:ee:ff",
         rssi=-60,
@@ -3811,8 +3867,8 @@ def test_poll_needed_recency_uses_service_info_time() -> None:
     assert parser.poll_needed(service_info, None) is False
 
     fresh = make_bluetooth_service_info(
-        name="sps",
-        manufacturer_data={2096: b"\x0f\x12\x00Z\xc7W\x06"},
+        name="tps",
+        manufacturer_data={2248: b"\x84\x14\x00\x88\x99d\x06"},
         service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
         address="aa:bb:cc:dd:ee:ff",
         rssi=-60,

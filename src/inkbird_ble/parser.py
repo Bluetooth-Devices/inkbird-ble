@@ -289,6 +289,11 @@ MODEL_INFO = {
         notify_uuid=None,
         use_local_name_for_device=False,
         parse_adv=True,
+        # Advertisement-only, like the IBS-P02B: the scan response already
+        # carries temperature, humidity and battery, while a poll reads only
+        # temperature and humidity. After a failed connect attempt, some units
+        # stopped reporting until their power was cycled.
+        supports_polling=False,
     ),
     Model.IBS_TH2: ModelInfo(
         name="IBS-TH2/P01B",
