@@ -14,7 +14,7 @@ must supply it (notify-only devices).
 | `ITH-11-B`              | Hygrometer              | advertisement      | local name `ith-11-b`              | temperature, humidity, battery                                                 |
 | `ITH-13-B`              | Hygrometer              | advertisement      | local name `ith-13-b`              | temperature, humidity, battery                                                 |
 | `ITH-21-B`              | Hygrometer              | advertisement      | local name `ith-21-b`              | temperature, humidity, battery                                                 |
-| `IAM-T1`                | Indoor air quality      | GATT notify        | manufacturer-data `AC-6200` prefix | temperature, humidity, CO₂, atmospheric pressure                               |
+| `IAM-T1`                | Indoor air quality      | GATT poll          | manufacturer-data `AC-6200` prefix | temperature, humidity, CO₂, atmospheric pressure                               |
 | `IAM-T2`                | Indoor air quality      | advertisement      | 17-byte payload + MAC prefix       | temperature, humidity, CO₂                                                     |
 | `IHT-2PB`               | 3-probe thermometer     | GATT notify        | local name `Ink@IHT-2PB#…`         | temperature × 3 probes                                                         |
 | `INT-11P-B`             | Connected BBQ probe     | GATT poll          | local name `int-11p-b`             | probe temperature, ambient temperature, probe battery, case battery            |
@@ -37,10 +37,12 @@ must supply it (notify-only devices).
   connection, see issue [#116]). All fields are already in the broadcast.
 - **GATT poll** — the device exposes a readable characteristic; call
   `async_poll(ble_device)` when `poll_needed()` returns true. `INT-11P-B`
-  carries _no_ readings in its advertisement, so it must be polled.
+  carries _no_ readings in its advertisement, so it must be polled. `IAM-T1`
+  only sends readings to a connected client; a poll requests them and
+  disconnects, instead of holding a connection that drains its batteries.
 - **GATT notify** — the device pushes readings over a notify characteristic;
-  call `async_start(service_info, ble_device)` to subscribe. `IAM-T1` and
-  `IHT-2PB` use this transport. `IHT-2PB` additionally requires two
+  call `async_start(service_info, ble_device)` to subscribe. `IHT-2PB`
+  uses this transport and additionally requires two
   activation writes (handled transparently) before it starts streaming. The
   `IDT-34c-B` advertises only a name (no manufacturer data), so it is matched
   by local name; its `ff01` characteristic streams all six probe temperatures

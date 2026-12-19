@@ -98,10 +98,14 @@ advertisement at all — it is detected by name and read over GATT. A poll yield
 its probe and ambient temperatures (`temperature_probe`, `temperature_ambient`)
 and its probe and case battery levels (`probe_battery`, `case_battery`).
 
+The `IAM-T1` is polled as well: a poll asks it for its readings and
+disconnects. Pass a `device_data_changed_callback` to learn when its display
+unit (°C/°F) changes.
+
 ### Notify models
 
-Some models (for example the `IAM-T1` and the `IHT-2PB` probe thermometer) push
-readings over GATT notifications. Start a notification session and receive
+Some models (for example the `IHT-2PB` probe thermometer) push readings over
+GATT notifications. Start a notification session and receive
 updates through callbacks:
 
 ```python
@@ -113,7 +117,7 @@ def on_device_data_changed(device_data):
     print(device_data)
 
 data = INKBIRDBluetoothDeviceData(
-    "IAM-T1",
+    "IHT-2PB",
     update_callback=on_update,
     device_data_changed_callback=on_device_data_changed,
 )
