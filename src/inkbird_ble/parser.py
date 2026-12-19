@@ -101,10 +101,12 @@ INKBIRD_UNPACK = struct.Struct("<hH").unpack
 # IAM-T1 frame identifiers
 IAM_T1_NOTIFY_DATA_PREFIX = b"\xaa\x01"
 IAM_T1_NOTIFY_STATE_PREFIX = b"\xaa\x05"
+IAM_T1_NOTIFY_INTERVAL_PREFIX = b"\xaa\x02"
 
 # IAM-T1 frame lengths (header + payload).
 IAM_T1_STATE_NOTIFY_LENGTH = 12
 IAM_T1_DATA_NOTIFY_LENGTH = 16
+IAM_T1_INTERVAL_NOTIFY_LENGTH = 11
 
 # IAM-T1 frames are ``55 aa <cmd> <total length> <payload...> <checksum>``. A
 # frame can arrive split over several notifications, or several frames in one.
@@ -119,6 +121,12 @@ IAM_T1_NOTIFY_UUID = UUID("0000ffe4-0000-1000-8000-00805f9b34fb")
 IAM_T1_WRITE_UUID = UUID("0000ffe9-0000-1000-8000-00805f9b34fb")
 IAM_T1_REQUEST = b"\x55\xaa\x09\x06\x01\x0f"
 IAM_T1_POLL_TIMEOUT = 10.0
+
+# The IAM-T1's sampling intervals in minutes, by their code in the interval
+# frame. It is polled once per interval; the margin absorbs the jitter of the
+# caller's poll schedule. Polls are not aligned with the device's measurements.
+IAM_T1_SAMPLING_INTERVALS = {0x00: 1, 0x01: 2, 0x02: 5, 0x04: 10}
+IAM_T1_POLL_MARGIN = 30.0
 
 # Advertisement message lengths (2-byte manufacturer id prefix + payload).
 NINE_BYTE_MESSAGE_LENGTH = 9
@@ -679,6 +687,7 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         self._device_data = device_data.copy() if device_data else {}
         self._update_callback = update_callback
         self._device_data_changed_callback = device_data_changed_callback
+        self._iam_t1_sampling_interval: int | None = None
 
     @property
     def uses_notify(self) -> bool:
@@ -839,6 +848,14 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
                 _LOGGER.debug("IAM-T1 unit changed: %s (%s)", unit, self._device_data)
                 if self._device_data_changed_callback is not None:
                     self._device_data_changed_callback(self._device_data)
+        elif (
+            len(data) == IAM_T1_INTERVAL_NOTIFY_LENGTH
+            and bytes(data[1:3]) == IAM_T1_NOTIFY_INTERVAL_PREFIX
+        ):
+            minutes = IAM_T1_SAMPLING_INTERVALS.get(data[4])
+            _LOGGER.debug("IAM-T1 sampling interval: %s min", minutes)
+            self._iam_t1_sampling_interval = minutes
+            self.update_sensor("sampling_interval", None, minutes)
         elif (
             len(data) == IAM_T1_DATA_NOTIFY_LENGTH
             and bytes(data[1:3]) == IAM_T1_NOTIFY_DATA_PREFIX
@@ -1164,7 +1181,10 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         if not self._supports_polling:
             poll_needed = False
         elif self._device_type in GATT_POLL_MODELS:
-            poll_needed = last_poll is None or last_poll > MIN_POLL_INTERVAL
+            poll_interval = MIN_POLL_INTERVAL
+            if minutes := self._iam_t1_sampling_interval:
+                poll_interval = minutes * 60 - IAM_T1_POLL_MARGIN
+            poll_needed = last_poll is None or last_poll > poll_interval
         else:
             poll_needed = (
                 not self._last_full_update
@@ -1212,27 +1232,60 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         char = service.get_characteristic(dev_info.characteristic_uuid)
         return await client.read_gatt_char(char)
 
-    async def _async_request_iam_t1(self, client: BleakClientWithServiceCache) -> bytes:
-        """Request the IAM-T1's telemetry; the answer ends with its unit frame."""
+    async def _async_request_iam_t1(
+        self, client: BleakClientWithServiceCache, interval_code: int | None = None
+    ) -> bytes:
+        """Request the IAM-T1's telemetry; the answer ends with its unit frame.
+
+        With an interval code, the device's interval frame is then written back
+        with that code. The device keeps the change only if the connection stays
+        up until it echoes the new frame.
+        """
         frames: list[bytes] = []
         partial_frame = bytearray()
         answered = asyncio.Event()
+        echoed = asyncio.Event()
+        new_frame = b""
 
         def _on_notify(_sender: BleakGATTCharacteristic, data: bytearray) -> None:
             for frame in self._take_iam_t1_frames(partial_frame, data):
                 frames.append(frame)
                 if frame[1:3] == IAM_T1_NOTIFY_STATE_PREFIX:
                     answered.set()
+                if frame == new_frame:
+                    echoed.set()
 
         await client.start_notify(IAM_T1_NOTIFY_UUID, _on_notify)
         await client.write_gatt_char(IAM_T1_WRITE_UUID, IAM_T1_REQUEST, response=True)
+        await self._async_wait_iam_t1(answered, "answer")
+        if interval_code is not None:
+            new_frame = self._iam_t1_interval_frame(frames, interval_code)
+            await client.write_gatt_char(IAM_T1_WRITE_UUID, new_frame, response=True)
+            await self._async_wait_iam_t1(echoed, "confirmation")
+        return b"".join(frames)
+
+    async def _async_wait_iam_t1(self, event: asyncio.Event, what: str) -> None:
+        """Wait for the IAM-T1 to send its answer or confirmation."""
         try:
             async with asyncio.timeout(IAM_T1_POLL_TIMEOUT):
-                await answered.wait()
+                await event.wait()
         except TimeoutError as err:
-            msg = f"No answer from {self.name} within {IAM_T1_POLL_TIMEOUT}s"
+            msg = f"No {what} from {self.name} within {IAM_T1_POLL_TIMEOUT}s"
             raise BleakError(msg) from err
-        return b"".join(frames)
+
+    def _iam_t1_interval_frame(self, frames: list[bytes], code: int) -> bytes:
+        """Return the IAM-T1's own interval frame with a new interval code."""
+        for frame in frames:
+            if (
+                len(frame) == IAM_T1_INTERVAL_NOTIFY_LENGTH
+                and frame[1:3] == IAM_T1_NOTIFY_INTERVAL_PREFIX
+            ):
+                new_frame = bytearray(frame)
+                new_frame[4] = code
+                new_frame[-1] = sum(new_frame[:-1]) & 0xFF
+                return bytes(new_frame)
+        msg = f"No sampling interval from {self.name}"
+        raise BleakError(msg)
 
     async def _async_read_int_11i_b(
         self, client: BleakClientWithServiceCache, service: Any
@@ -1293,6 +1346,23 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             self._update_int_11i_b_from_raw(payload)
         elif self._device_type == Model.IAM_T1:
             self._update_iam_t1_from_raw(payload)
+        return self._finish_update()
+
+    async def async_set_sampling_interval(
+        self, ble_device: BLEDevice, minutes: int
+    ) -> SensorUpdate:
+        """Set the IAM-T1's sampling interval, in minutes."""
+        codes = {value: code for code, value in IAM_T1_SAMPLING_INTERVALS.items()}
+        if self._device_type is not Model.IAM_T1 or minutes not in codes:
+            msg = f"Cannot set a {minutes} min sampling interval on {self.name}"
+            raise ValueError(msg)
+        payload = await async_connect_action(
+            ble_device,
+            lambda client: self._async_request_iam_t1(client, codes[minutes]),
+        )
+        if TYPE_CHECKING:
+            assert payload is not None
+        self._update_iam_t1_from_raw(payload)
         return self._finish_update()
 
     def _update_bbq_model(self, data: bytes, _msg_length: int) -> None:

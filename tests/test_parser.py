@@ -2366,14 +2366,14 @@ def _iam_t1_service_info() -> BluetoothServiceInfoBleak:
 
 
 def _iam_t1_client(answer: list[bytes]) -> MagicMock:
-    """A client whose request write is answered with ``answer`` notifications."""
+    """A client that answers the request with ``answer`` and echoes other writes."""
     notify_callbacks: list[Callable[[Any, bytearray], None]] = []
 
     async def start_notify(_uuid: str, callback: Any) -> None:
         notify_callbacks.append(callback)
 
-    async def write_gatt_char(_uuid: str, _data: bytes, response: bool) -> None:
-        for notification in answer:
+    async def write_gatt_char(_uuid: str, data: bytes, response: bool) -> None:
+        for notification in answer if data == b"\x55\xaa\x09\x06\x01\x0f" else [data]:
             notify_callbacks[-1](MagicMock(), bytearray(notification))
 
     return MagicMock(
@@ -2499,6 +2499,91 @@ async def test_iam_t1_poll_without_answer_raises_and_disconnects() -> None:
         await _poll_iam_t1(client)
     assert client.write_gatt_char.await_count == 2
     assert client.disconnect.await_count == 2
+
+
+IAM_T1_BLE_DEVICE = BLEDevice(
+    address="62:00:A1:3C:AE:7B", name="Ink@IAM-T1", details={}
+)
+IAM_T1_SAMPLING_INTERVAL_KEY = DeviceKey(key="sampling_interval", device_id=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interval_frame", "minutes", "not_due", "due"),
+    [
+        ("55aa020b0400000001a4b5", 10, 540.0, 590.0),
+        ("55aa020b0000000001a4b1", 1, 20.0, 50.0),
+        ("55aa020b0300000001a4b4", None, 300.0, 340.0),  # unknown code
+    ],
+    ids=["10min", "1min", "unknown"],
+)
+async def test_iam_t1_poll_follows_sampling_interval(
+    interval_frame: str, minutes: int | None, not_due: float, due: float
+) -> None:
+    """The sampling interval is reported, and the IAM-T1 is read once per interval."""
+    parser = INKBIRDBluetoothDeviceData(Model.IAM_T1)
+    service_info = _iam_t1_service_info()
+    parser.update(service_info)
+    client = _iam_t1_client([bytes.fromhex(interval_frame), IAM_T1_UNIT_FRAME])
+    with patch("inkbird_ble.parser.establish_connection", return_value=client):
+        update = await parser.async_poll(IAM_T1_BLE_DEVICE)
+    assert update.entity_values[IAM_T1_SAMPLING_INTERVAL_KEY].native_value == minutes
+    assert parser.poll_needed(service_info, not_due) is False
+    assert parser.poll_needed(service_info, due) is True
+
+
+@pytest.mark.asyncio
+async def test_iam_t1_set_sampling_interval() -> None:
+    """Setting the interval rewrites the device's own interval frame."""
+    parser = INKBIRDBluetoothDeviceData(Model.IAM_T1)
+    parser.update(_iam_t1_service_info())
+    client = _iam_t1_client(
+        [IAM_T1_READING_FRAME, IAM_T1_SETTINGS_FRAMES, IAM_T1_UNIT_FRAME]
+    )
+    with patch("inkbird_ble.parser.establish_connection", return_value=client):
+        update = await parser.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 5)
+    written = client.write_gatt_char.await_args.args[1]
+    assert written == bytes.fromhex("55aa020b0200000001a4b3")
+    assert update.entity_values[IAM_T1_SAMPLING_INTERVAL_KEY].native_value == 5
+    assert _iam_t1_reading(update) == IAM_T1_ANSWER_READING
+
+
+@pytest.mark.asyncio
+async def test_iam_t1_set_sampling_interval_errors() -> None:
+    """Unsupported values, other models and a missing interval frame write nothing."""
+    parser = INKBIRDBluetoothDeviceData(Model.IAM_T1)
+    parser.update(_iam_t1_service_info())
+    probe = INKBIRDBluetoothDeviceData(Model.INT_11P_B)
+    client = _iam_t1_client([IAM_T1_UNIT_FRAME])
+    with patch("inkbird_ble.parser.establish_connection", return_value=client):
+        with pytest.raises(ValueError, match="3 min"):
+            await parser.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 3)
+        with pytest.raises(ValueError, match="INT_11P_B"):
+            await probe.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 5)
+        with pytest.raises(BleakError, match="No sampling interval"):
+            await parser.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 5)
+    assert client.write_gatt_char.await_count == 2  # only the requests
+
+
+@pytest.mark.asyncio
+async def test_iam_t1_set_sampling_interval_without_confirmation() -> None:
+    """A device that does not echo the new interval fails the change."""
+    parser = INKBIRDBluetoothDeviceData(Model.IAM_T1)
+    parser.update(_iam_t1_service_info())
+    client = _iam_t1_client([IAM_T1_SETTINGS_FRAMES, IAM_T1_UNIT_FRAME])
+    answer_requests_only = client.write_gatt_char.side_effect
+
+    async def write_gatt_char(uuid: str, data: bytes, response: bool) -> None:
+        if data == b"\x55\xaa\x09\x06\x01\x0f":
+            await answer_requests_only(uuid, data, response)
+
+    client.write_gatt_char.side_effect = write_gatt_char
+    with (
+        patch("inkbird_ble.parser.establish_connection", return_value=client),
+        patch("inkbird_ble.parser.IAM_T1_POLL_TIMEOUT", 0.01),
+        pytest.raises(BleakError, match="No confirmation"),
+    ):
+        await parser.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 5)
 
 
 @pytest.mark.asyncio
