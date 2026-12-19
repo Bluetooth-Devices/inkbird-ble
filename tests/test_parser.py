@@ -2062,7 +2062,7 @@ async def test_passive_detect_iam_t1() -> None:
     )
     parser.update(service_info)
     assert parser.device_type == Model.IAM_T1
-    assert parser.poll_needed(service_info, None) is False
+    assert parser.poll_needed(service_info, None) is True
     assert parser.name == "IAM-T1 EEFF"
     assert parser.supported(service_info) is True
 
@@ -2093,8 +2093,8 @@ async def test_notify_does_nothing_not_supported() -> None:
 
 
 @pytest.mark.asyncio
-async def test_notify_callbacks_iam_t1_f() -> None:
-    """Test notify with passing data in F."""
+async def test_poll_iam_t1_f() -> None:
+    """Test a poll in F; the unit frame arrives after the reading."""
 
     last_update: SensorUpdate | None = None
 
@@ -2122,29 +2122,26 @@ async def test_notify_callbacks_iam_t1_f() -> None:
     )
     parser.update(service_info)
     assert parser.supported(service_info) is True
-    assert parser.poll_needed(service_info, None) is False
-    assert parser.uses_notify
+    assert parser.poll_needed(service_info, None) is True
+    assert parser.uses_notify is False
     disconnect_mock = AsyncMock()
 
     async def start_notify_mock(
         uuid: UUID, callback: Callable[[UUID, bytes], None]
     ) -> None:
         callback(uuid, b"U")
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x01\x11")
         callback(uuid, b"U\xaa\x01\x10\x10\x03\x0b\x01\xd6\x02\xe3\x03\xf1\x01\x00\xcf")
+        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x01\x11")
 
-    mock_client = MagicMock(start_notify=start_notify_mock, disconnect=disconnect_mock)
+    mock_client = MagicMock(
+        start_notify=start_notify_mock,
+        write_gatt_char=AsyncMock(),
+        disconnect=disconnect_mock,
+    )
     with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
+        last_update = await parser.async_poll(
+            BLEDevice(address="62:00:A1:3C:AE:7B", name="Ink@IAM-T1", details={})
         )
-        await asyncio.sleep(0)
-        await parser.async_stop()
 
     assert last_update == SensorUpdate(
         title=None,
@@ -2218,8 +2215,8 @@ async def test_notify_callbacks_iam_t1_f() -> None:
 
 
 @pytest.mark.asyncio
-async def test_notify_iam_t1_c() -> None:
-    """Test notify with passing data in C."""
+async def test_poll_iam_t1_c() -> None:
+    """Test a poll in C."""
     last_update: SensorUpdate | None = None
 
     def _update_callback(update: SensorUpdate) -> None:
@@ -2246,29 +2243,26 @@ async def test_notify_iam_t1_c() -> None:
     )
     parser.update(service_info)
     assert parser.supported(service_info) is True
-    assert parser.poll_needed(service_info, None) is False
-    assert parser.uses_notify
+    assert parser.poll_needed(service_info, None) is True
+    assert parser.uses_notify is False
     disconnect_mock = AsyncMock()
 
     async def start_notify_mock(
         uuid: UUID, callback: Callable[[UUID, bytes], None]
     ) -> None:
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x00\x10")
         callback(uuid, b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\x04K\x03")
         callback(uuid, b"U\xaa\x01\x10\x00\x00\xfe\x01\xd6\x02\xd9\x03\xf1\x01\x00\xb5")
+        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x00\x10")
 
-    mock_client = MagicMock(start_notify=start_notify_mock, disconnect=disconnect_mock)
+    mock_client = MagicMock(
+        start_notify=start_notify_mock,
+        write_gatt_char=AsyncMock(),
+        disconnect=disconnect_mock,
+    )
     with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
+        last_update = await parser.async_poll(
+            BLEDevice(address="62:00:A1:3C:AE:7B", name="Ink@IAM-T1", details={})
         )
-        await asyncio.sleep(0)
-        await parser.async_stop()
     assert last_update == SensorUpdate(
         title=None,
         devices={
@@ -2340,30 +2334,27 @@ async def test_notify_iam_t1_c() -> None:
     )
 
 
-@pytest.mark.asyncio
-async def test_notify_iam_t1_corrupt_temperature_dropped() -> None:
-    """A corrupt IAM-T1 notification (|temperature| > 200 °C) is dropped.
+# The answer of a real IAM-T1 to a request, in the order it sends it:
+# reading (23.2°C, 31.0%, 849ppm, 977hPa), interval, thresholds, alarm, unit.
+IAM_T1_READING_FRAME = bytes.fromhex("55aa01100000e80136035103d1010159")
+IAM_T1_SETTINGS_FRAMES = (
+    bytes.fromhex("55aa020b0400000001a4b5")  # sampling interval
+    + bytes.fromhex("55aa030e057803e8057803e800e0")  # CO2 thresholds
+    + bytes.fromhex("55aa0409000000000c")  # alarm
+)
+IAM_T1_UNIT_FRAME = bytes.fromhex("55aa050c013c0000015a00a8")
+IAM_T1_ANSWER_READING = (23.2, 31.0, 849, 977)
 
-    The IAM-T1 notify payload encodes temperature as an unsigned 16-bit value
-    plus a separate sign nibble, so a garbage ``0xFFFF`` temperature field
-    with ``sign == 0`` decodes to 6553.5 °C — the same wraparound shape the
-    signed advertisement parsers block at the source (#155 / #188 / #193).
-    Notify cannot switch to signed parsing without breaking the protocol, so
-    the implausible-temperature guard catches it on the notify side and
-    drops the whole packet rather than publishing any of its fields.
-    """
-    updates: list[SensorUpdate] = []
 
-    def _update_callback(update: SensorUpdate) -> None:
-        updates.append(update)
-
-    def _data_callback(data: dict[str, Any]) -> None:
-        """Callback for data updates."""
-
-    parser = INKBIRDBluetoothDeviceData(
-        Model.IAM_T1, {}, _update_callback, _data_callback
+def _iam_t1_reading(update: SensorUpdate) -> tuple[Any, ...]:
+    return tuple(
+        update.entity_values[DeviceKey(key=key, device_id=None)].native_value
+        for key in ("temperature", "humidity", "carbon_dioxide", "pressure")
     )
-    service_info = make_bluetooth_service_info(
+
+
+def _iam_t1_service_info() -> BluetoothServiceInfoBleak:
+    return make_bluetooth_service_info(
         name="Ink@IAM-T1",
         manufacturer_data={12628: b"AC-6200a13cae\x00\x00"},
         service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
@@ -2372,292 +2363,147 @@ async def test_notify_iam_t1_corrupt_temperature_dropped() -> None:
         service_data={},
         source="local",
     )
-    parser.update(service_info)
-    disconnect_mock = AsyncMock()
 
-    async def start_notify_mock(
-        uuid: UUID, callback: Callable[[UUID, bytes], None]
-    ) -> None:
-        # Unit-setting packet (Celsius): low nibble of data[10] = 0 -> Celsius.
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x00\x10")
-        # Data packet: sign nibble 0, temp bytes ff ff (-> 6553.5 °C), but
-        # humidity 01 f4 (-> 50.0%) is perfectly plausible. The temperature
-        # guard must drop the whole packet rather than publish a bogus
-        # 6553.5 °C reading alongside the valid humidity.
-        callback(uuid, b"U\xaa\x01\x10\x00\xff\xff\x01\xf4\x04M\x03\xfe\x01\x00A")
 
-    mock_client = MagicMock(start_notify=start_notify_mock, disconnect=disconnect_mock)
-    with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
+def _iam_t1_client(answer: list[bytes]) -> MagicMock:
+    """A client whose request write is answered with ``answer`` notifications."""
+    notify_callbacks: list[Callable[[Any, bytearray], None]] = []
+
+    async def start_notify(_uuid: str, callback: Any) -> None:
+        notify_callbacks.append(callback)
+
+    async def write_gatt_char(_uuid: str, _data: bytes, response: bool) -> None:
+        for notification in answer:
+            notify_callbacks[-1](MagicMock(), bytearray(notification))
+
+    return MagicMock(
+        start_notify=AsyncMock(side_effect=start_notify),
+        write_gatt_char=AsyncMock(side_effect=write_gatt_char),
+        disconnect=AsyncMock(),
+    )
+
+
+async def _poll_iam_t1(client: MagicMock) -> SensorUpdate:
+    """Poll an IAM-T1 through ``client``, set up the way Home Assistant does."""
+    parser = INKBIRDBluetoothDeviceData(
+        Model.IAM_T1, {}, lambda _update: None, lambda _data: None
+    )
+    parser.update(_iam_t1_service_info())
+    with (
+        patch("inkbird_ble.parser.establish_connection", return_value=client),
+        patch("inkbird_ble.parser.IAM_T1_POLL_TIMEOUT", 0.01),
+    ):
+        return await parser.async_poll(
+            BLEDevice(address="62:00:A1:3C:AE:7B", name="Ink@IAM-T1", details={})
         )
-        await asyncio.sleep(0)
-        await parser.async_stop()
 
-    # The corrupt-temperature packet produced no update callback at all.
-    assert updates == []
+
+def test_iam_t1_is_polled_not_held_connected() -> None:
+    """The IAM-T1 is read with brief polls instead of a held connection."""
+    parser = INKBIRDBluetoothDeviceData(Model.IAM_T1)
+    service_info = _iam_t1_service_info()
+    parser.update(service_info)
+    assert parser.uses_notify is False
+    assert parser.poll_needed(service_info, None) is True
+    assert parser.poll_needed(service_info, 10.0) is False
+    assert parser.poll_needed(service_info, MIN_POLL_INTERVAL + 1.0) is True
 
 
 @pytest.mark.asyncio
-async def test_notify_iam_t1_corrupt_humidity_dropped() -> None:
-    """A corrupt IAM-T1 notification (humidity > 100%) is dropped (#141 family)."""
-    updates: list[SensorUpdate] = []
-
-    def _update_callback(update: SensorUpdate) -> None:
-        updates.append(update)
-
-    def _data_callback(data: dict[str, Any]) -> None:
-        """Callback for data updates."""
-
-    parser = INKBIRDBluetoothDeviceData(
-        Model.IAM_T1, {}, _update_callback, _data_callback
+async def test_iam_t1_poll_requests_reading_and_disconnects() -> None:
+    """A poll subscribes, asks for telemetry, returns the reading, disconnects."""
+    client = _iam_t1_client(
+        [IAM_T1_READING_FRAME, IAM_T1_SETTINGS_FRAMES, IAM_T1_UNIT_FRAME]
     )
-    service_info = make_bluetooth_service_info(
-        name="Ink@IAM-T1",
-        manufacturer_data={12628: b"AC-6200a13cae\x00\x00"},
-        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
-        address="62:00:A1:3C:AE:7B",
-        rssi=-44,
-        service_data={},
-        source="local",
+    update = await _poll_iam_t1(client)
+    assert _iam_t1_reading(update) == IAM_T1_ANSWER_READING
+    assert str(client.start_notify.await_args.args[0]) == (
+        "0000ffe4-0000-1000-8000-00805f9b34fb"
     )
-    parser.update(service_info)
-    disconnect_mock = AsyncMock()
-
-    async def start_notify_mock(
-        uuid: UUID, callback: Callable[[UUID, bytes], None]
-    ) -> None:
-        # Unit-setting packet (no update callback)
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x00\x10")
-        # Data packet with humidity bytes ff ff -> 6553.5%; must be dropped
-        # whole rather than publishing a temperature from a corrupt packet.
-        callback(uuid, b"U\xaa\x01\x10\x00\x00\xe8\xff\xff\x04M\x03\xfe\x01\x00A")
-
-    mock_client = MagicMock(start_notify=start_notify_mock, disconnect=disconnect_mock)
-    with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
-        )
-        await asyncio.sleep(0)
-        await parser.async_stop()
-
-    # The corrupt packet produced no update callback at all.
-    assert updates == []
+    client.write_gatt_char.assert_awaited_once()
+    request = client.write_gatt_char.await_args
+    assert str(request.args[0]) == "0000ffe9-0000-1000-8000-00805f9b34fb"
+    assert request.args[1] == b"\x55\xaa\x09\x06\x01\x0f"
+    assert request.kwargs == {"response": True}
+    client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_notify_iam_t1_corrupt_co2_dropped() -> None:
-    """A corrupt IAM-T1 notification (CO2 > 40000 ppm) is dropped.
-
-    CO2 is an unsigned 16-bit field in the IAM-T1 notify protocol, so a
-    garbage ``0xFFFF`` decodes to 65535 ppm — the same corrupt-byte shape
-    as the temperature/humidity guards. Temperature and humidity in this
-    packet are valid (23.2 °C, 50%), so only the CO2-specific guard can
-    catch this case; without it the bogus 65535 ppm reading would publish
-    alongside the otherwise plausible fields.
-    """
-    updates: list[SensorUpdate] = []
-
-    def _update_callback(update: SensorUpdate) -> None:
-        updates.append(update)
-
-    def _data_callback(data: dict[str, Any]) -> None:
-        """Callback for data updates."""
-
-    parser = INKBIRDBluetoothDeviceData(
-        Model.IAM_T1, {}, _update_callback, _data_callback
-    )
-    service_info = make_bluetooth_service_info(
-        name="Ink@IAM-T1",
-        manufacturer_data={12628: b"AC-6200a13cae\x00\x00"},
-        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
-        address="62:00:A1:3C:AE:7B",
-        rssi=-44,
-        service_data={},
-        source="local",
-    )
-    parser.update(service_info)
-    disconnect_mock = AsyncMock()
-
-    async def start_notify_mock(
-        uuid: UUID, callback: Callable[[UUID, bytes], None]
-    ) -> None:
-        # Unit-setting packet (no update callback)
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x00\x10")
-        # Data packet: valid temp/humidity (23.2 °C, 50%) but CO2 bytes
-        # ff ff -> 65535 ppm. The packet must drop whole rather than
-        # publishing a bogus CO2 alongside the plausible fields.
-        callback(uuid, b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\xff\xff\x03\xfe\x01\x00A")
-
-    mock_client = MagicMock(start_notify=start_notify_mock, disconnect=disconnect_mock)
-    with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
-        )
-        await asyncio.sleep(0)
-        await parser.async_stop()
-
-    assert updates == []
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # Seen on a real IAM-T1: 15 bytes, then the checksum on its own.
+        [IAM_T1_READING_FRAME[:15], IAM_T1_READING_FRAME[15:]],
+        # Several frames bundled into one notification.
+        [IAM_T1_READING_FRAME + IAM_T1_SETTINGS_FRAMES],
+        # A truncated reading (issue #119) is replaced by the next frame.
+        [IAM_T1_READING_FRAME[:12], IAM_T1_READING_FRAME],
+        # A stray tail, junk and a bad length byte are skipped.
+        [
+            IAM_T1_READING_FRAME[15:],
+            b"\x00\x01\x02\x03",
+            b"\x55\xaa\x01\x02\x00\x00",
+            IAM_T1_READING_FRAME + b"\x00\x01\x02\x03\x04",
+        ],
+    ],
+    ids=["split", "bundled", "truncated", "garbage"],
+)
+async def test_iam_t1_poll_reassembles_frames(answer: list[bytes]) -> None:
+    """Frames are put back together however the notifications cut them."""
+    update = await _poll_iam_t1(_iam_t1_client([*answer, IAM_T1_UNIT_FRAME]))
+    assert _iam_t1_reading(update) == IAM_T1_ANSWER_READING
 
 
 @pytest.mark.asyncio
-async def test_notify_iam_t1_corrupt_pressure_dropped() -> None:
-    """A corrupt IAM-T1 notification (pressure > 1200 hPa) is dropped.
-
-    Pressure is an unsigned 16-bit field in the IAM-T1 notify protocol, so
-    a garbage ``0xFFFF`` decodes to 65535 hPa — far above any plausible
-    atmospheric reading. With the other fields valid (temp 23.2 °C,
-    humidity 50%, CO2 1101 ppm), only the pressure-specific guard blocks
-    this corruption.
-    """
-    updates: list[SensorUpdate] = []
-
-    def _update_callback(update: SensorUpdate) -> None:
-        updates.append(update)
-
-    def _data_callback(data: dict[str, Any]) -> None:
-        """Callback for data updates."""
-
-    parser = INKBIRDBluetoothDeviceData(
-        Model.IAM_T1, {}, _update_callback, _data_callback
-    )
-    service_info = make_bluetooth_service_info(
-        name="Ink@IAM-T1",
-        manufacturer_data={12628: b"AC-6200a13cae\x00\x00"},
-        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
-        address="62:00:A1:3C:AE:7B",
-        rssi=-44,
-        service_data={},
-        source="local",
-    )
-    parser.update(service_info)
-    disconnect_mock = AsyncMock()
-
-    async def start_notify_mock(
-        uuid: UUID, callback: Callable[[UUID, bytes], None]
-    ) -> None:
-        # Unit-setting packet (no update callback)
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x00\x10")
-        # Data packet: valid temp/humidity/CO2 but pressure bytes ff ff
-        # -> 65535 hPa. The packet must drop whole.
-        callback(uuid, b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\x04M\xff\xff\x01\x00A")
-
-    mock_client = MagicMock(start_notify=start_notify_mock, disconnect=disconnect_mock)
-    with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
-        )
-        await asyncio.sleep(0)
-        await parser.async_stop()
-
-    assert updates == []
+@pytest.mark.parametrize(
+    "corrupt_reading",
+    [
+        # sign 0, temperature ff ff -> 6553.5 °C
+        b"U\xaa\x01\x10\x00\xff\xff\x01\xf4\x04M\x03\xfe\x01\x00A",
+        # humidity ff ff -> 6553.5 % (#141)
+        b"U\xaa\x01\x10\x00\x00\xe8\xff\xff\x04M\x03\xfe\x01\x00A",
+        # CO2 ff ff -> 65535 ppm
+        b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\xff\xff\x03\xfe\x01\x00A",
+        # pressure ff ff -> 65535 hPa
+        b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\x04M\xff\xff\x01\x00A",
+    ],
+    ids=["temperature", "humidity", "co2", "pressure"],
+)
+async def test_iam_t1_poll_drops_implausible_reading(corrupt_reading: bytes) -> None:
+    """A reading with an impossible field is dropped whole, without retrying."""
+    client = _iam_t1_client([corrupt_reading, IAM_T1_UNIT_FRAME])
+    update = await _poll_iam_t1(client)
+    assert DeviceKey(key="temperature", device_id=None) not in update.entity_values
+    client.write_gatt_char.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_iam_t1_multiple_updates_with_broken_packet() -> None:
-    """Test IAM-T1 handling multiple updates from issue #119.
+async def test_iam_t1_poll_without_callbacks() -> None:
+    """Polling works without callbacks, also once the unit is known."""
+    parser = INKBIRDBluetoothDeviceData(Model.IAM_T1)
+    parser.update(_iam_t1_service_info())
+    for _ in range(2):
+        client = _iam_t1_client([IAM_T1_READING_FRAME, IAM_T1_UNIT_FRAME])
+        with patch("inkbird_ble.parser.establish_connection", return_value=client):
+            update = await parser.async_poll(
+                BLEDevice(address="62:00:A1:3C:AE:7B", name="Ink@IAM-T1", details={})
+            )
+        assert _iam_t1_reading(update) == IAM_T1_ANSWER_READING
 
-    This test validates that the parser correctly processes a sequence of packets
-    including a broken packet (12 bytes with data prefix) that should be ignored.
-    The test uses real packet data from issue #119 where a truncated packet
-    caused the unit to incorrectly switch.
-    """
-    updates: list[SensorUpdate] = []
 
-    def _update_callback(update: SensorUpdate) -> None:
-        updates.append(update)
-
-    def _data_callback(data: dict[str, Any]) -> None:
-        """Callback for data updates."""
-
-    parser = INKBIRDBluetoothDeviceData(
-        Model.IAM_T1, {}, _update_callback, _data_callback
-    )
-    service_info = make_bluetooth_service_info(
-        name="Ink@IAM-T1",
-        manufacturer_data={12628: b"AC-6200a13cae\x00\x00"},
-        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
-        address="62:00:A1:3C:AE:7B",
-        rssi=-44,
-        service_data={},
-        source="local",
-    )
-    parser.update(service_info)
-    disconnect_mock = AsyncMock()
-
-    async def start_notify_mock(
-        uuid: UUID, callback: Callable[[UUID, bytes], None]
-    ) -> None:
-        # Initial unit setting (Celsius) - doesn't trigger update callback
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x00\x10")
-        # Valid data packet 1: temp=23.3°C, humidity=50.0%, co2=1103ppm
-        callback(uuid, b"U\xaa\x01\x10\x00\x00\xe9\x01\xf4\x04O\x03\xfe\x01\x00C")
-        # Valid data packet 2: temp=23.2°C, humidity=50.0%, co2=1101ppm
-        callback(uuid, b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\x04M\x03\xfe\x01\x00A")
-        # The broken packet (12 bytes with data prefix, should be 16)
-        # This packet will be ignored
-        callback(uuid, b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\x04K\x03")
-        # Valid data packet 3 (after broken packet)
-        callback(uuid, b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\x04F\x03\xfe\x01\x009")
-        # Valid data packet 4
-        callback(uuid, b"U\xaa\x01\x10\x00\x00\xe8\x01\xf4\x04D\x03\xfe\x01\x007")
-
-    mock_client = MagicMock(start_notify=start_notify_mock, disconnect=disconnect_mock)
-    with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
-        )
-        await asyncio.sleep(0)
-        await parser.async_stop()
-
-    # Should have received updates for the 4 valid data packets
-    # (not the broken one)
-    # This is the key assertion: we got exactly 4 updates,
-    # proving the broken packet was ignored
-    assert len(updates) == 4
-
-    # Verify the final update has values from the last valid packet
-    # Note: Due to how the parser works, all updates reference the
-    # same mutable state, so we can only reliably verify the final
-    # state matches the last packet sent
-    temp_key = DeviceKey(key="temperature", device_id=None)
-    humidity_key = DeviceKey(key="humidity", device_id=None)
-    co2_key = DeviceKey(key="carbon_dioxide", device_id=None)
-
-    # The last update should have values from packet 4
-    assert updates[-1].entity_values[temp_key].native_value == 23.2
-    assert updates[-1].entity_values[humidity_key].native_value == 50.0
-    assert updates[-1].entity_values[co2_key].native_value == 1092
+@pytest.mark.asyncio
+async def test_iam_t1_poll_without_answer_raises_and_disconnects() -> None:
+    """No complete answer within the timeout is a poll failure; it retries once."""
+    client = _iam_t1_client([IAM_T1_READING_FRAME])
+    with pytest.raises(BleakError):
+        await _poll_iam_t1(client)
+    assert client.write_gatt_char.await_count == 2
+    assert client.disconnect.await_count == 2
 
 
 @pytest.mark.asyncio
 async def test_retry_iam_t1_f() -> None:
-    """Test retry with notify with passing data in F."""
+    """Test a poll in F that succeeds on the retry."""
 
     last_update: SensorUpdate | None = None
     data_callbacks: list[dict[str, Any]] = []
@@ -2687,8 +2533,8 @@ async def test_retry_iam_t1_f() -> None:
     )
     parser.update(service_info)
     assert parser.supported(service_info) is True
-    assert parser.poll_needed(service_info, None) is False
-    assert parser.uses_notify
+    assert parser.poll_needed(service_info, None) is True
+    assert parser.uses_notify is False
     disconnect_mock = AsyncMock()
 
     attempt = 0
@@ -2706,172 +2552,21 @@ async def test_retry_iam_t1_f() -> None:
         callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x01\x11")
         callback(uuid, b"U\xaa\x01\x10\x10\x03\x0b\x01\xd6\x02\xe3\x03\xf1\x01\x00\xcf")
 
-    mock_client = MagicMock(start_notify=start_notify_mock, disconnect=disconnect_mock)
+    mock_client = MagicMock(
+        start_notify=start_notify_mock,
+        write_gatt_char=AsyncMock(),
+        disconnect=disconnect_mock,
+    )
     with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
+        last_update = await parser.async_poll(
+            BLEDevice(address="62:00:A1:3C:AE:7B", name="Ink@IAM-T1", details={})
         )
-        await asyncio.sleep(0)
-        await parser.async_stop()
 
     assert last_update is not None
     assert data_callbacks == [
         {"temp_unit": Units.TEMP_CELSIUS},
         {"temp_unit": Units.TEMP_FAHRENHEIT},
     ]
-
-
-@pytest.mark.asyncio
-async def test_reconnect_iam_t1_f() -> None:
-    """Test reconnect with notify with passing data in F."""
-
-    last_update: SensorUpdate | None = None
-
-    def _update_callback(update: SensorUpdate) -> None:
-        nonlocal last_update
-        last_update = update
-
-    def _data_callback(data: dict[str, Any]) -> None:
-        """
-        Callback for data updates.
-        """
-
-    parser = INKBIRDBluetoothDeviceData(
-        Model.IAM_T1, {}, _update_callback, _data_callback
-    )
-    assert parser.device_type == Model.IAM_T1
-    service_info = make_bluetooth_service_info(
-        name="Ink@IAM-T1",
-        manufacturer_data={12628: b"AC-6200a13cae\x00\x00"},
-        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
-        address="62:00:A1:3C:AE:7B",
-        rssi=-44,
-        service_data={},
-        source="local",
-    )
-    parser.update(service_info)
-    assert parser.supported(service_info) is True
-    assert parser.poll_needed(service_info, None) is False
-    assert parser.uses_notify
-    disconnect_mock = AsyncMock()
-    start_notify_calls = 0
-
-    async def start_notify_mock(
-        uuid: UUID, callback: Callable[[UUID, bytes], None]
-    ) -> None:
-        nonlocal start_notify_calls
-        start_notify_calls += 1
-        callback(uuid, b"U")
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x01\x11")
-        callback(uuid, b"U\xaa\x01\x10\x10\x03\x0b\x01\xd6\x02\xe3\x03\xf1\x01\x00\xcf")
-
-    set_disconnected_callback_mock = MagicMock()
-    mock_client = MagicMock(
-        start_notify=start_notify_mock,
-        disconnect=disconnect_mock,
-        set_disconnected_callback=set_disconnected_callback_mock,
-    )
-    with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
-        await parser.async_start(
-            service_info,
-            BLEDevice(
-                address="62:00:A1:3C:AE:7B",
-                name="Ink@IAM-T1",
-                details={},
-            ),
-        )
-        await asyncio.sleep(0)
-        assert set_disconnected_callback_mock.called
-        set_disconnected_callback_mock.call_args[0][0](mock_client)
-        await asyncio.sleep(0)
-        assert start_notify_calls == 1
-        async_fire_time_changed(datetime.now(UTC) + timedelta(seconds=5))
-        await asyncio.sleep(0)
-        assert start_notify_calls == 2
-        await parser.async_stop()
-
-    assert last_update is not None
-
-
-@pytest.mark.asyncio
-async def test_notify_iam_t1_connection_failure_retries() -> None:
-    """A failed notify connection is logged and retried after the backoff.
-
-    When every connection attempt raises (``async_connect_action`` propagates a
-    ``BleakError``), ``_async_start_notify`` must swallow the error, wait, and
-    reconnect on the next loop iteration rather than letting the notify task
-    die. The first connection here fails; after the 5s backoff the retry
-    succeeds and the device starts streaming.
-    """
-    last_update: SensorUpdate | None = None
-
-    def _update_callback(update: SensorUpdate) -> None:
-        nonlocal last_update
-        last_update = update
-
-    def _data_callback(data: dict[str, Any]) -> None:
-        """Callback for data updates."""
-
-    parser = INKBIRDBluetoothDeviceData(
-        Model.IAM_T1, {}, _update_callback, _data_callback
-    )
-    service_info = make_bluetooth_service_info(
-        name="Ink@IAM-T1",
-        manufacturer_data={12628: b"AC-6200a13cae\x00\x00"},
-        service_uuids=["0000fff0-0000-1000-8000-00805f9b34fb"],
-        address="62:00:A1:3C:AE:7B",
-        rssi=-44,
-        service_data={},
-        source="local",
-    )
-    parser.update(service_info)
-    assert parser.uses_notify
-
-    disconnect_mock = AsyncMock()
-
-    async def start_notify_mock(
-        uuid: UUID, callback: Callable[[UUID, bytes], None]
-    ) -> None:
-        callback(uuid, b"U\xaa\x05\x0c\x00\x00\x00\x00\x00\x00\x01\x11")
-        callback(uuid, b"U\xaa\x01\x10\x10\x03\x0b\x01\xd6\x02\xe3\x03\xf1\x01\x00\xcf")
-
-    mock_client = MagicMock(
-        start_notify=start_notify_mock,
-        disconnect=disconnect_mock,
-        set_disconnected_callback=MagicMock(),
-    )
-
-    connect_calls = 0
-
-    async def establish_mock(*_args: Any, **_kwargs: Any) -> MagicMock:
-        nonlocal connect_calls
-        connect_calls += 1
-        if connect_calls == 1:
-            msg = "connection failed"
-            raise BleakError(msg)
-        return mock_client
-
-    with patch("inkbird_ble.parser.establish_connection", establish_mock):
-        await parser.async_start(
-            service_info,
-            BLEDevice(address="62:00:A1:3C:AE:7B", name="Ink@IAM-T1", details={}),
-        )
-        await asyncio.sleep(0)
-        # First attempt failed: the error was logged, nothing delivered yet.
-        assert connect_calls == 1
-        assert last_update is None
-        # Advance past the 5s backoff so the loop reconnects and succeeds.
-        async_fire_time_changed(datetime.now(UTC) + timedelta(seconds=5))
-        await asyncio.sleep(0)
-        assert connect_calls == 2
-        await parser.async_stop()
-
-    assert last_update is not None
 
 
 def test_IBS_P02B():
@@ -4123,6 +3818,153 @@ async def test_notify_iht_2pb_ignored_after_stop() -> None:
     assert updates == []
 
 
+@pytest.mark.asyncio
+async def test_reconnect_notify_iht_2pb() -> None:
+    """Test the notify loop reconnects after the device disconnects."""
+
+    last_update: SensorUpdate | None = None
+
+    def _update_callback(update: SensorUpdate) -> None:
+        nonlocal last_update
+        last_update = update
+
+    def _data_callback(data: dict[str, Any]) -> None:
+        """
+        Callback for data updates.
+        """
+
+    parser = INKBIRDBluetoothDeviceData(
+        Model.IHT_2PB, {}, _update_callback, _data_callback
+    )
+    assert parser.device_type == Model.IHT_2PB
+    service_info = make_bluetooth_service_info(
+        name="Ink@IHT-2PB#c4b",
+        manufacturer_data={18505: b"2PB6200a1359c4b"},
+        service_uuids=[],
+        address="62:00:A1:35:9C:4B",
+        rssi=-33,
+        service_data={},
+        source="local",
+    )
+    parser.update(service_info)
+    assert parser.supported(service_info) is True
+    assert parser.poll_needed(service_info, None) is False
+    assert parser.uses_notify
+    disconnect_mock = AsyncMock()
+    start_notify_calls = 0
+
+    async def start_notify_mock(
+        uuid: UUID, callback: Callable[[UUID, bytes], None]
+    ) -> None:
+        nonlocal start_notify_calls
+        start_notify_calls += 1
+        callback(uuid, b"\x55\xaa\x02\x02\x01\x3d\x41")
+
+    set_disconnected_callback_mock = MagicMock()
+    mock_client = MagicMock(
+        start_notify=start_notify_mock,
+        write_gatt_char=AsyncMock(),
+        disconnect=disconnect_mock,
+        set_disconnected_callback=set_disconnected_callback_mock,
+    )
+    with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
+        await parser.async_start(
+            service_info,
+            BLEDevice(
+                address="62:00:A1:35:9C:4B",
+                name="Ink@IHT-2PB#c4b",
+                details={},
+            ),
+        )
+        await asyncio.sleep(0)
+        assert set_disconnected_callback_mock.called
+        set_disconnected_callback_mock.call_args[0][0](mock_client)
+        await asyncio.sleep(0)
+        assert start_notify_calls == 1
+        async_fire_time_changed(datetime.now(UTC) + timedelta(seconds=5))
+        await asyncio.sleep(0)
+        assert start_notify_calls == 2
+        await parser.async_stop()
+
+    assert last_update is not None
+
+
+@pytest.mark.asyncio
+async def test_notify_iht_2pb_connection_failure_retries() -> None:
+    """A failed notify connection is logged and retried after the backoff.
+
+    When every connection attempt raises (``async_connect_action`` propagates a
+    ``BleakError``), ``_async_start_notify`` must swallow the error, wait, and
+    reconnect on the next loop iteration rather than letting the notify task
+    die. The first connection here fails; after the 5s backoff the retry
+    succeeds and the device starts streaming.
+    """
+    last_update: SensorUpdate | None = None
+
+    def _update_callback(update: SensorUpdate) -> None:
+        nonlocal last_update
+        last_update = update
+
+    def _data_callback(data: dict[str, Any]) -> None:
+        """Callback for data updates."""
+
+    parser = INKBIRDBluetoothDeviceData(
+        Model.IHT_2PB, {}, _update_callback, _data_callback
+    )
+    service_info = make_bluetooth_service_info(
+        name="Ink@IHT-2PB#c4b",
+        manufacturer_data={18505: b"2PB6200a1359c4b"},
+        service_uuids=[],
+        address="62:00:A1:35:9C:4B",
+        rssi=-33,
+        service_data={},
+        source="local",
+    )
+    parser.update(service_info)
+    assert parser.uses_notify
+
+    disconnect_mock = AsyncMock()
+
+    async def start_notify_mock(
+        uuid: UUID, callback: Callable[[UUID, bytes], None]
+    ) -> None:
+        callback(uuid, b"\x55\xaa\x02\x02\x01\x3d\x41")
+
+    mock_client = MagicMock(
+        start_notify=start_notify_mock,
+        write_gatt_char=AsyncMock(),
+        disconnect=disconnect_mock,
+        set_disconnected_callback=MagicMock(),
+    )
+
+    connect_calls = 0
+
+    async def establish_mock(*_args: Any, **_kwargs: Any) -> MagicMock:
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls == 1:
+            msg = "connection failed"
+            raise BleakError(msg)
+        return mock_client
+
+    with patch("inkbird_ble.parser.establish_connection", establish_mock):
+        await parser.async_start(
+            service_info,
+            BLEDevice(address="62:00:A1:35:9C:4B", name="Ink@IHT-2PB#c4b", details={}),
+        )
+        await asyncio.sleep(0)
+        # First attempt failed: the error was logged, nothing delivered yet.
+        assert connect_calls == 1
+        assert last_update is None
+        # Advance past the 5s backoff so the loop reconnects and succeeds.
+        async_fire_time_changed(datetime.now(UTC) + timedelta(seconds=5))
+        await asyncio.sleep(0)
+        assert connect_calls == 2
+        await parser.async_stop()
+
+    assert last_update is not None
+
+
 def test_notify_callback_drops_model_without_handler() -> None:
     """A notification for a model with no notify handler is dropped, not raised."""
     updates: list[SensorUpdate] = []
@@ -4814,12 +4656,6 @@ async def test_notify_idt_34c_b_short_packet_dropped() -> None:
 # to the names of its dedicated bespoke tests and a meta-test verifies
 # both set coverage and that every declared name resolves to a real test.
 _NOTIFY_CORRUPT_INPUT_TESTS: dict[Model, tuple[str, ...]] = {
-    Model.IAM_T1: (
-        "test_notify_iam_t1_corrupt_temperature_dropped",
-        "test_notify_iam_t1_corrupt_humidity_dropped",
-        "test_notify_iam_t1_corrupt_co2_dropped",
-        "test_notify_iam_t1_corrupt_pressure_dropped",
-    ),
     Model.IHT_2PB: ("test_notify_iht_2pb_skips_invalid_packets",),
     Model.IDT_34C_B: ("test_notify_idt_34c_b_short_packet_dropped",),
 }
