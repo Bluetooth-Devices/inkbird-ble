@@ -12,11 +12,12 @@ from sensor_state_data import (
     Units,
 )
 
-from .parser import INKBIRDBluetoothDeviceData, Model
+from .parser import IAM_T1_SAMPLING_INTERVALS, INKBIRDBluetoothDeviceData, Model
 
 __version__ = "1.7.1"
 
 __all__ = [
+    "IAM_T1_SAMPLING_INTERVALS",
     "DeviceClass",
     "DeviceKey",
     "INKBIRDBluetoothDeviceData",

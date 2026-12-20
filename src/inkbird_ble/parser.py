@@ -98,13 +98,35 @@ IAM_T1_CHARACTERISTIC_UUID = UUID("0000fff4-0000-1000-8000-00805f9b34fb")
 
 INKBIRD_UNPACK = struct.Struct("<hH").unpack
 
-# IAM-T1 notify packet identifiers
+# IAM-T1 frame identifiers
 IAM_T1_NOTIFY_DATA_PREFIX = b"\xaa\x01"
 IAM_T1_NOTIFY_STATE_PREFIX = b"\xaa\x05"
+IAM_T1_NOTIFY_INTERVAL_PREFIX = b"\xaa\x02"
 
-# IAM-T1 notification packet lengths (header + payload).
+# IAM-T1 frame lengths (header + payload).
 IAM_T1_STATE_NOTIFY_LENGTH = 12
 IAM_T1_DATA_NOTIFY_LENGTH = 16
+IAM_T1_INTERVAL_NOTIFY_LENGTH = 11
+
+# IAM-T1 frames are ``55 aa <cmd> <total length> <payload...> <checksum>``. A
+# frame can arrive split over several notifications, or several frames in one.
+IAM_T1_FRAME_HEADER = b"\x55\xaa"
+IAM_T1_FRAME_LENGTH_OFFSET = 3
+IAM_T1_FRAME_MIN_LENGTH = 4
+
+# A poll subscribes to the IAM-T1's frames, writes the "send all telemetry"
+# request and waits for the answer. Subscribing alone only gets the next
+# reading at the device's sampling interval; the request gets it at once.
+IAM_T1_NOTIFY_UUID = UUID("0000ffe4-0000-1000-8000-00805f9b34fb")
+IAM_T1_WRITE_UUID = UUID("0000ffe9-0000-1000-8000-00805f9b34fb")
+IAM_T1_REQUEST = b"\x55\xaa\x09\x06\x01\x0f"
+IAM_T1_POLL_TIMEOUT = 10.0
+
+# The IAM-T1's sampling intervals in minutes, by their code in the interval
+# frame. It is polled once per interval; the margin absorbs the jitter of the
+# caller's poll schedule. Polls are not aligned with the device's measurements.
+IAM_T1_SAMPLING_INTERVALS = {0x00: 1, 0x01: 2, 0x02: 5, 0x04: 10}
+IAM_T1_POLL_MARGIN = 30.0
 
 # Advertisement message lengths (2-byte manufacturer id prefix + payload).
 NINE_BYTE_MESSAGE_LENGTH = 9
@@ -373,7 +395,9 @@ MODEL_INFO = {
         unpacker=INKBIRD_UNPACK,
         service_uuid=UUID("0000ffe0-0000-1000-8000-00805f9b34fb"),
         characteristic_uuid=None,
-        notify_uuid=UUID("0000ffe4-0000-1000-8000-00805f9b34fb"),
+        # Polled, not held connected: a notify_uuid here would make it a
+        # NOTIFY_MODELS member. The poll subscribes to IAM_T1_NOTIFY_UUID.
+        notify_uuid=None,
         use_local_name_for_device=False,
         parse_adv=False,
     ),
@@ -507,8 +531,10 @@ NOTIFY_MODELS = {
 }
 # Connectable probes whose readings are only available via a GATT read of a
 # data characteristic (no usable advertisement payload). They are not in the
-# length-based SENSOR_MODELS sets, but they must still be polled.
-GATT_POLL_MODELS = {Model.INT_11P_B, Model.INT_11I_B}
+# length-based SENSOR_MODELS sets, but they must still be polled. The IAM-T1
+# only sends readings to a connected client; it is polled with a brief
+# connection because holding one open drains its batteries in weeks.
+GATT_POLL_MODELS = {Model.INT_11P_B, Model.INT_11I_B, Model.IAM_T1}
 
 # Notify-only models that advertise nothing but a local name (no manufacturer
 # data), so they must be matched by name before the manufacturer-data guard in
@@ -584,7 +610,7 @@ HUMIDITY_SENSOR_NOT_FITTED = frozenset((0, 0xFFFF))
 MAX_PLAUSIBLE_HUMIDITY = 100.0
 
 # Companion plausibility ceiling for ambient/indoor-air decoders (currently
-# the IAM-T1 notify path). That protocol encodes temperature as an unsigned
+# the IAM-T1 decoder). That protocol encodes temperature as an unsigned
 # 16-bit value plus a separate sign nibble, so a garbage ``0xFFFF`` field with
 # ``sign == 0`` decodes to 6553.5 °C — the same wraparound shape as the
 # #155 / #188 / #193 advertisement family, which the signed advertisement
@@ -609,7 +635,7 @@ MAX_PLAUSIBLE_AMBIENT_TEMPERATURE_CELSIUS = 200.0
 # marks a corrupt packet, so the whole reading is dropped.
 MAX_PLAUSIBLE_BATTERY_PERCENTAGE = 100
 
-# CO2 and atmospheric pressure ceilings for the IAM-T1 notify packet. Both
+# CO2 and atmospheric pressure ceilings for the IAM-T1 reading frame. Both
 # fields are decoded as unsigned 16-bit values from raw bytes (data[9:11] and
 # data[11:13] respectively); a garbage ``0xFFFF`` field surfaces as 65535 ppm
 # or 65535 hPa, the same corrupt-byte shape as the #141 humidity and #155
@@ -661,6 +687,7 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         self._device_data = device_data.copy() if device_data else {}
         self._update_callback = update_callback
         self._device_data_changed_callback = device_data_changed_callback
+        self._iam_t1_sampling_interval: int | None = None
 
     @property
     def uses_notify(self) -> bool:
@@ -769,8 +796,46 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         if handler is not None:
             handler(self, sender, data)
 
-    def _notify_iam_t1(self, sender: BleakGATTCharacteristic, data: bytearray) -> None:
-        """Parse an IAM-T1 notification."""
+    @staticmethod
+    def _take_iam_t1_frames(buffer: bytearray, data: bytearray) -> list[bytes]:
+        """Return the IAM-T1 frames completed by this notification.
+
+        ``buffer`` holds the start of a frame whose remaining bytes are still to
+        come. A notification that starts with the frame header begins a new
+        frame (dropping an unfinished one, e.g. a truncated packet as in #119).
+        Any other notification continues the unfinished frame, or is dropped if
+        there is none. Frames are cut by their length byte, so several frames
+        in one notification are split apart.
+        """
+        if data[:2] == IAM_T1_FRAME_HEADER:
+            buffer[:] = data
+        elif buffer:
+            buffer += data
+        frames: list[bytes] = []
+        while len(buffer) > IAM_T1_FRAME_LENGTH_OFFSET:
+            frame_length = buffer[IAM_T1_FRAME_LENGTH_OFFSET]
+            if (
+                buffer[:2] != IAM_T1_FRAME_HEADER
+                or frame_length < IAM_T1_FRAME_MIN_LENGTH
+            ):
+                buffer.clear()
+                break
+            if len(buffer) < frame_length:
+                break
+            frames.append(bytes(buffer[:frame_length]))
+            del buffer[:frame_length]
+        return frames
+
+    def _update_iam_t1_from_raw(self, payload: bytes) -> None:
+        """Parse the frames of an IAM-T1 answer."""
+        frames = self._take_iam_t1_frames(bytearray(), bytearray(payload))
+        # The unit frame follows the reading; apply it first.
+        frames.sort(key=lambda frame: frame[1:3] != IAM_T1_NOTIFY_STATE_PREFIX)
+        for frame in frames:
+            self._update_iam_t1_frame(frame)
+
+    def _update_iam_t1_frame(self, data: bytes) -> None:
+        """Parse an IAM-T1 frame."""
         if (
             len(data) == IAM_T1_STATE_NOTIFY_LENGTH
             and bytes(data[1:3]) == IAM_T1_NOTIFY_STATE_PREFIX
@@ -780,10 +845,17 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             _LOGGER.debug("IAM-T1 unit: %s (%s)", unit, self._device_data)
             if unit != self._device_data.get("temp_unit"):
                 self._device_data["temp_unit"] = unit
-                if TYPE_CHECKING:
-                    assert self._device_data_changed_callback is not None
                 _LOGGER.debug("IAM-T1 unit changed: %s (%s)", unit, self._device_data)
-                self._device_data_changed_callback(self._device_data)
+                if self._device_data_changed_callback is not None:
+                    self._device_data_changed_callback(self._device_data)
+        elif (
+            len(data) == IAM_T1_INTERVAL_NOTIFY_LENGTH
+            and bytes(data[1:3]) == IAM_T1_NOTIFY_INTERVAL_PREFIX
+        ):
+            minutes = IAM_T1_SAMPLING_INTERVALS.get(data[4])
+            _LOGGER.debug("IAM-T1 sampling interval: %s min", minutes)
+            self._iam_t1_sampling_interval = minutes
+            self.update_sensor("sampling_interval", None, minutes)
         elif (
             len(data) == IAM_T1_DATA_NOTIFY_LENGTH
             and bytes(data[1:3]) == IAM_T1_NOTIFY_DATA_PREFIX
@@ -829,15 +901,9 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
                 co2,
             )
             self.update_predefined_sensor(SensorLibrary.PRESSURE__HPA, pressure)
-            if TYPE_CHECKING:
-                assert self._update_callback is not None
-            self._update_callback(self._finish_update())
         else:
             _LOGGER.debug(
-                "Unexpected notification from %s length: %d header: %s",
-                sender,
-                len(data),
-                bytes(data[:3]),
+                "Ignoring IAM-T1 frame: command 0x%02x, %d bytes", data[2], len(data)
             )
 
     @staticmethod
@@ -1115,7 +1181,10 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         if not self._supports_polling:
             poll_needed = False
         elif self._device_type in GATT_POLL_MODELS:
-            poll_needed = last_poll is None or last_poll > MIN_POLL_INTERVAL
+            poll_interval = MIN_POLL_INTERVAL
+            if minutes := self._iam_t1_sampling_interval:
+                poll_interval = minutes * 60 - IAM_T1_POLL_MARGIN
+            poll_needed = last_poll is None or last_poll > poll_interval
         else:
             poll_needed = (
                 not self._last_full_update
@@ -1154,12 +1223,69 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         """Poll the device for updates."""
         if TYPE_CHECKING:
             assert self._device_type is not None
+        if self._device_type is Model.IAM_T1:
+            return await self._async_request_iam_t1(client)
         dev_info = MODEL_INFO[self._device_type]
         service = client.services.get_service(dev_info.service_uuid)
         if self._device_type is Model.INT_11I_B:
             return await self._async_read_int_11i_b(client, service)
         char = service.get_characteristic(dev_info.characteristic_uuid)
         return await client.read_gatt_char(char)
+
+    async def _async_request_iam_t1(
+        self, client: BleakClientWithServiceCache, interval_code: int | None = None
+    ) -> bytes:
+        """Request the IAM-T1's telemetry; the answer ends with its unit frame.
+
+        With an interval code, the device's interval frame is then written back
+        with that code. The device keeps the change only if the connection stays
+        up until it echoes the new frame.
+        """
+        frames: list[bytes] = []
+        partial_frame = bytearray()
+        answered = asyncio.Event()
+        echoed = asyncio.Event()
+        new_frame = b""
+
+        def _on_notify(_sender: BleakGATTCharacteristic, data: bytearray) -> None:
+            for frame in self._take_iam_t1_frames(partial_frame, data):
+                frames.append(frame)
+                if frame[1:3] == IAM_T1_NOTIFY_STATE_PREFIX:
+                    answered.set()
+                if frame == new_frame:
+                    echoed.set()
+
+        await client.start_notify(IAM_T1_NOTIFY_UUID, _on_notify)
+        await client.write_gatt_char(IAM_T1_WRITE_UUID, IAM_T1_REQUEST, response=True)
+        await self._async_wait_iam_t1(answered, "answer")
+        if interval_code is not None:
+            new_frame = self._iam_t1_interval_frame(frames, interval_code)
+            await client.write_gatt_char(IAM_T1_WRITE_UUID, new_frame, response=True)
+            await self._async_wait_iam_t1(echoed, "confirmation")
+        return b"".join(frames)
+
+    async def _async_wait_iam_t1(self, event: asyncio.Event, what: str) -> None:
+        """Wait for the IAM-T1 to send its answer or confirmation."""
+        try:
+            async with asyncio.timeout(IAM_T1_POLL_TIMEOUT):
+                await event.wait()
+        except TimeoutError as err:
+            msg = f"No {what} from {self.name} within {IAM_T1_POLL_TIMEOUT}s"
+            raise BleakError(msg) from err
+
+    def _iam_t1_interval_frame(self, frames: list[bytes], code: int) -> bytes:
+        """Return the IAM-T1's own interval frame with a new interval code."""
+        for frame in frames:
+            if (
+                len(frame) == IAM_T1_INTERVAL_NOTIFY_LENGTH
+                and frame[1:3] == IAM_T1_NOTIFY_INTERVAL_PREFIX
+            ):
+                new_frame = bytearray(frame)
+                new_frame[4] = code
+                new_frame[-1] = sum(new_frame[:-1]) & 0xFF
+                return bytes(new_frame)
+        msg = f"No sampling interval from {self.name}"
+        raise BleakError(msg)
 
     async def _async_read_int_11i_b(
         self, client: BleakClientWithServiceCache, service: Any
@@ -1218,6 +1344,25 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             self._update_int_11p_b_from_raw(payload)
         elif self._device_type == Model.INT_11I_B:
             self._update_int_11i_b_from_raw(payload)
+        elif self._device_type == Model.IAM_T1:
+            self._update_iam_t1_from_raw(payload)
+        return self._finish_update()
+
+    async def async_set_sampling_interval(
+        self, ble_device: BLEDevice, minutes: int
+    ) -> SensorUpdate:
+        """Set the IAM-T1's sampling interval, in minutes."""
+        codes = {value: code for code, value in IAM_T1_SAMPLING_INTERVALS.items()}
+        if self._device_type is not Model.IAM_T1 or minutes not in codes:
+            msg = f"Cannot set a {minutes} min sampling interval on {self.name}"
+            raise ValueError(msg)
+        payload = await async_connect_action(
+            ble_device,
+            lambda client: self._async_request_iam_t1(client, codes[minutes]),
+        )
+        if TYPE_CHECKING:
+            assert payload is not None
+        self._update_iam_t1_from_raw(payload)
         return self._finish_update()
 
     def _update_bbq_model(self, data: bytes, _msg_length: int) -> None:
@@ -1322,7 +1467,7 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
     def _is_co2_plausible(self, co2_ppm: int) -> bool:
         """Return ``False`` for a CO2 reading outside the plausible range.
 
-        Scoped to the IAM-T1 notify path, whose protocol encodes CO2 as an
+        Scoped to the IAM-T1 decoder, whose protocol encodes CO2 as an
         unsigned 16-bit field. A garbage ``0xFFFF`` decodes to 65535 ppm —
         the same wraparound shape as the #141 humidity / #155 temperature
         families. Callers drop the whole packet rather than publish a value
@@ -1341,7 +1486,7 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
     def _is_pressure_plausible(self, pressure_hpa: int) -> bool:
         """Return ``False`` for atmospheric pressure outside the plausible range.
 
-        Scoped to the IAM-T1 notify path, whose protocol encodes pressure as
+        Scoped to the IAM-T1 decoder, whose protocol encodes pressure as
         an unsigned 16-bit field. A garbage ``0xFFFF`` decodes to 65535 hPa —
         the same corrupt-byte shape as the CO2 / humidity / temperature
         guards. Real atmospheric pressure spans roughly 870-1085 hPa;
@@ -1543,7 +1688,6 @@ INKBIRDBluetoothDeviceData._device_type_dispatch = {  # noqa: SLF001
 }
 
 INKBIRDBluetoothDeviceData._notify_dispatch = {  # noqa: SLF001
-    Model.IAM_T1: INKBIRDBluetoothDeviceData._notify_iam_t1,  # noqa: SLF001
     Model.IHT_2PB: INKBIRDBluetoothDeviceData._notify_iht_2pb,  # noqa: SLF001
     Model.IDT_34C_B: INKBIRDBluetoothDeviceData._notify_idt_34c_b,  # noqa: SLF001
 }
