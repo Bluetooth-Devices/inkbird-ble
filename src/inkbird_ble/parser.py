@@ -521,6 +521,24 @@ MANUFACTURER_DATA_ID_EXCLUDES = {2}
 
 MIN_POLL_INTERVAL = 330.0
 
+# iBBQ battery poll (opt-in). The iBBQ advertisement carries only probe
+# temperatures; the battery level needs a GATT session: log in on fff2,
+# subscribe to fff1, write the battery command to fff5, and the reply on fff1 is
+# 0x24 followed by current and max voltage as little-endian uint16s.
+IBBQ_SETTINGS_RESULT_UUID = UUID("0000fff1-0000-1000-8000-00805f9b34fb")
+IBBQ_ACCOUNT_VERIFY_UUID = UUID("0000fff2-0000-1000-8000-00805f9b34fb")
+IBBQ_SETTINGS_DATA_UUID = UUID("0000fff5-0000-1000-8000-00805f9b34fb")
+IBBQ_CREDENTIALS = bytes.fromhex("2107060504030201b8220000000000")
+IBBQ_BATTERY_COMMAND = bytes.fromhex("082400000000")
+IBBQ_BATTERY_REPLY_PREFIX = 0x24
+IBBQ_BATTERY_REPLY_LEN = 5
+IBBQ_DEFAULT_MAX_VOLTAGE = 6550
+IBBQ_BATTERY_REPLY_TIMEOUT = 5.0
+# Only connect if the probe has broadcast this recently, so a probe that has
+# been switched off is never tried.
+IBBQ_SEEN_RECENTLY = 60.0
+MIN_BATTERY_POLL_INTERVAL = 300.0
+
 
 async def async_connect_action(
     ble_device: BLEDevice,
@@ -650,10 +668,20 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         device_data: dict[str, Any] | None = None,
         update_callback: Callable[[SensorUpdate], None] | None = None,
         device_data_changed_callback: Callable[[dict[str, Any]], None] | None = None,
+        battery_poll_interval: float | None = None,
     ) -> None:
-        """Initialize the class."""
+        """Initialize the class.
+
+        ``battery_poll_interval`` (seconds) opts BBQ probes into a periodic GATT
+        battery read; ``None`` leaves them advertisement-only.
+        """
         super().__init__()
         self._device_type = try_parse_model(device_type)
+        self._battery_poll_interval = (
+            max(battery_poll_interval, MIN_BATTERY_POLL_INTERVAL)
+            if battery_poll_interval
+            else None
+        )
         # Last time we got a full update from ADV data
         self._last_full_update = 0.0
         self._notify_task: asyncio.Task[None] | None = None
@@ -1112,7 +1140,16 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         since the last successful poll (``last_poll`` is the number of seconds
         since the last poll, or ``None`` if the device has never been polled).
         """
-        if not self._supports_polling:
+        if self._bbq_battery_poll_enabled:
+            if TYPE_CHECKING:
+                assert self._battery_poll_interval is not None
+            seen_recently = (
+                monotonic_time_coarse() - service_info.time
+            ) < IBBQ_SEEN_RECENTLY
+            poll_needed = seen_recently and (
+                last_poll is None or last_poll > self._battery_poll_interval
+            )
+        elif not self._supports_polling:
             poll_needed = False
         elif self._device_type in GATT_POLL_MODELS:
             poll_needed = last_poll is None or last_poll > MIN_POLL_INTERVAL
@@ -1123,6 +1160,18 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             )
         _LOGGER.debug("Poll needed for INKBIRD device %s: %s", self.name, poll_needed)
         return poll_needed
+
+    @property
+    def supports_battery_poll(self) -> bool:
+        """Return True if this model can have its battery polled on request."""
+        return (
+            self._device_type is not None
+            and MODEL_INFO[self._device_type].model_type is ModelType.BBQ
+        )
+
+    @property
+    def _bbq_battery_poll_enabled(self) -> bool:
+        return self._battery_poll_interval is not None and self.supports_battery_poll
 
     @property
     def _supports_polling(self) -> bool:
@@ -1203,8 +1252,73 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             return True
         return False
 
+    async def _async_read_ibbq_battery(
+        self, client: BleakClientWithServiceCache
+    ) -> bytes | None:
+        """Log in, request the battery level and wait for the reply on fff1."""
+        loop = asyncio.get_running_loop()
+        reply: asyncio.Future[bytes] = loop.create_future()
+
+        def _on_notify(_: BleakGATTCharacteristic, data: bytearray) -> None:
+            _LOGGER.debug("%s fff1 notification: %s", self.name, data.hex())
+            if (
+                not reply.done()
+                and len(data) >= IBBQ_BATTERY_REPLY_LEN
+                and data[0] == IBBQ_BATTERY_REPLY_PREFIX
+            ):
+                reply.set_result(bytes(data))
+
+        await self._async_write(client, IBBQ_ACCOUNT_VERIFY_UUID, IBBQ_CREDENTIALS)
+        await client.start_notify(IBBQ_SETTINGS_RESULT_UUID, _on_notify)
+        try:
+            await self._async_write(
+                client, IBBQ_SETTINGS_DATA_UUID, IBBQ_BATTERY_COMMAND
+            )
+            try:
+                async with asyncio.timeout(IBBQ_BATTERY_REPLY_TIMEOUT):
+                    return await reply
+            except TimeoutError:
+                _LOGGER.debug("%s gave no battery reply", self.name)
+                return None
+        finally:
+            with contextlib.suppress(BleakError):
+                await client.stop_notify(IBBQ_SETTINGS_RESULT_UUID)
+
+    @staticmethod
+    async def _async_write(
+        client: BleakClientWithServiceCache, uuid: UUID, payload: bytes
+    ) -> None:
+        """Write, with a response only if the characteristic supports one."""
+        char = client.services.get_characteristic(uuid)
+        if char is None:
+            raise BleakCharacteristicNotFoundError(str(uuid))
+        await client.write_gatt_char(char, payload, response="write" in char.properties)
+
+    def _update_ibbq_battery_from_raw(self, payload: bytes) -> None:
+        """Decode the 0x24 battery reply: current and max voltage."""
+        current = int.from_bytes(payload[1:3], "little")
+        maximum = int.from_bytes(payload[3:5], "little") or IBBQ_DEFAULT_MAX_VOLTAGE
+        battery = round(max(0, min(100, 100 * current / maximum)))
+        _LOGGER.debug(
+            "%s battery reply %s: voltage %d of %d, %d%%",
+            self.name,
+            payload.hex(),
+            current,
+            maximum,
+            battery,
+        )
+        self.update_predefined_sensor(SensorLibrary.BATTERY__PERCENTAGE, battery)
+
     async def async_poll(self, ble_device: BLEDevice) -> SensorUpdate:
         """Poll the device for updates."""
+        if self._bbq_battery_poll_enabled:
+            _LOGGER.debug("Polling battery of %s", self.name)
+            reply = await async_connect_action(
+                ble_device, self._async_read_ibbq_battery
+            )
+            if reply is not None:
+                self._update_ibbq_battery_from_raw(reply)
+            return self._finish_update()
         payload = await self._async_connect_and_read(ble_device)
         if self._device_type in EIGHTEEN_BYTE_SENSOR_MODELS:
             if not self._poll_read_too_short(payload, EIGHTEEN_BYTE_POLL_MIN_READ_LEN):
