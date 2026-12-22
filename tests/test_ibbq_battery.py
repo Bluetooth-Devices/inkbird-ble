@@ -176,3 +176,16 @@ async def test_battery_poll_missing_characteristic() -> None:
     ):
         await parser.async_poll(service_info.device)
     client.clear_cache.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_battery_poll_zero_voltage_is_dropped() -> None:
+    parser = INKBIRDBluetoothDeviceData(Model.IBBQ_4, battery_poll_interval=600)
+    service_info = _service_info()
+    parser.update(service_info)
+    reply = bytes.fromhex("2400007b19")
+    with patch(
+        "inkbird_ble.parser.establish_connection", return_value=_mock_client(reply)
+    ):
+        update = await parser.async_poll(service_info.device)
+    assert _battery(update) is None
