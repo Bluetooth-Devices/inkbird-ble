@@ -1298,8 +1298,9 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         """Decode the 0x24 battery reply: current and max voltage."""
         current = int.from_bytes(payload[1:3], "little")
         if not current:
-            # A real iBBQ-4 produced a 0% reading around being switched off. A
-            # zero voltage is not a reading, so drop it rather than report 0%.
+            # A real iBBQ-4 on charge (even with its switch off) answers with a
+            # zero voltage. That is not a reading, so keep the last battery level
+            # rather than report 0%.
             _LOGGER.debug(
                 "%s battery reply %s has no voltage", self.name, payload.hex()
             )

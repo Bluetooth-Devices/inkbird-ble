@@ -183,7 +183,8 @@ async def test_battery_poll_zero_voltage_is_dropped() -> None:
     parser = INKBIRDBluetoothDeviceData(Model.IBBQ_4, battery_poll_interval=600)
     service_info = _service_info()
     parser.update(service_info)
-    reply = bytes.fromhex("2400007b19")
+    # Captured from a real iBBQ-4 on charge: voltage 0 of max 6523.
+    reply = bytes.fromhex("2400007b1900")
     with patch(
         "inkbird_ble.parser.establish_connection", return_value=_mock_client(reply)
     ):
