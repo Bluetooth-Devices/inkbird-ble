@@ -2175,6 +2175,11 @@ async def test_poll_iam_t1_f() -> None:
                 device_class=SensorDeviceClass.PRESSURE,
                 native_unit_of_measurement=Units.PRESSURE_HPA,
             ),
+            DeviceKey(key="co2_calibration", device_id=None): SensorDescription(
+                device_key=DeviceKey(key="co2_calibration", device_id=None),
+                device_class=None,
+                native_unit_of_measurement=None,
+            ),
             DeviceKey(key="signal_strength", device_id=None): SensorDescription(
                 device_key=DeviceKey(key="signal_strength", device_id=None),
                 device_class=SensorDeviceClass.SIGNAL_STRENGTH,
@@ -2201,6 +2206,11 @@ async def test_poll_iam_t1_f() -> None:
                 device_key=DeviceKey(key="pressure", device_id=None),
                 name="Pressure",
                 native_value=1009,
+            ),
+            DeviceKey(key="co2_calibration", device_id=None): SensorValue(
+                device_key=DeviceKey(key="co2_calibration", device_id=None),
+                name="Co2 Calibration",
+                native_value=0,
             ),
             DeviceKey(key="signal_strength", device_id=None): SensorValue(
                 device_key=DeviceKey(key="signal_strength", device_id=None),
@@ -2295,6 +2305,11 @@ async def test_poll_iam_t1_c() -> None:
                 device_class=SensorDeviceClass.PRESSURE,
                 native_unit_of_measurement=Units.PRESSURE_HPA,
             ),
+            DeviceKey(key="co2_calibration", device_id=None): SensorDescription(
+                device_key=DeviceKey(key="co2_calibration", device_id=None),
+                device_class=None,
+                native_unit_of_measurement=None,
+            ),
             DeviceKey(key="signal_strength", device_id=None): SensorDescription(
                 device_key=DeviceKey(key="signal_strength", device_id=None),
                 device_class=SensorDeviceClass.SIGNAL_STRENGTH,
@@ -2321,6 +2336,11 @@ async def test_poll_iam_t1_c() -> None:
                 device_key=DeviceKey(key="pressure", device_id=None),
                 name="Pressure",
                 native_value=1009,
+            ),
+            DeviceKey(key="co2_calibration", device_id=None): SensorValue(
+                device_key=DeviceKey(key="co2_calibration", device_id=None),
+                name="Co2 Calibration",
+                native_value=0,
             ),
             DeviceKey(key="signal_strength", device_id=None): SensorValue(
                 device_key=DeviceKey(key="signal_strength", device_id=None),
@@ -2560,7 +2580,7 @@ async def test_iam_t1_set_sampling_interval_errors() -> None:
             await parser.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 3)
         with pytest.raises(ValueError, match="INT_11P_B"):
             await probe.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 5)
-        with pytest.raises(BleakError, match="No sampling interval"):
+        with pytest.raises(BleakError, match="No settings to change"):
             await parser.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 5)
     assert client.write_gatt_char.await_count == 2  # only the requests
 
@@ -2584,6 +2604,36 @@ async def test_iam_t1_set_sampling_interval_without_confirmation() -> None:
         pytest.raises(BleakError, match="No confirmation"),
     ):
         await parser.async_set_sampling_interval(IAM_T1_BLE_DEVICE, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offset", "frame"),
+    [(-60, IAM_T1_UNIT_FRAME), (25, bytes.fromhex("55aa050c00190000015a0084"))],
+    ids=["negative", "positive"],
+)
+async def test_iam_t1_set_co2_calibration(offset: int, frame: bytes) -> None:
+    """Setting the offset rewrites the device's own unit frame."""
+    parser = INKBIRDBluetoothDeviceData(Model.IAM_T1)
+    parser.update(_iam_t1_service_info())
+    client = _iam_t1_client([IAM_T1_READING_FRAME, IAM_T1_UNIT_FRAME])
+    with patch("inkbird_ble.parser.establish_connection", return_value=client):
+        update = await parser.async_set_co2_calibration(IAM_T1_BLE_DEVICE, offset)
+    assert client.write_gatt_char.await_args.args[1] == frame
+    key = DeviceKey(key="co2_calibration", device_id=None)
+    assert update.entity_values[key].native_value == offset
+    assert _iam_t1_reading(update) == IAM_T1_ANSWER_READING
+
+
+@pytest.mark.asyncio
+async def test_iam_t1_set_co2_calibration_errors() -> None:
+    """Offsets out of range and other models are refused."""
+    parser = INKBIRDBluetoothDeviceData(Model.IAM_T1)
+    probe = INKBIRDBluetoothDeviceData(Model.INT_11P_B)
+    with pytest.raises(ValueError, match="-256 ppm"):
+        await parser.async_set_co2_calibration(IAM_T1_BLE_DEVICE, -256)
+    with pytest.raises(ValueError, match="INT_11P_B"):
+        await probe.async_set_co2_calibration(IAM_T1_BLE_DEVICE, 5)
 
 
 @pytest.mark.asyncio

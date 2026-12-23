@@ -128,6 +128,10 @@ IAM_T1_POLL_TIMEOUT = 10.0
 IAM_T1_SAMPLING_INTERVALS = {0x00: 1, 0x01: 2, 0x02: 5, 0x04: 10}
 IAM_T1_POLL_MARGIN = 30.0
 
+# The IAM-T1's CO2 calibration offset in ppm: a sign byte and an amount byte in
+# the state frame.
+IAM_T1_MAX_CO2_CALIBRATION = 0xFF
+
 # Advertisement message lengths (2-byte manufacturer id prefix + payload).
 NINE_BYTE_MESSAGE_LENGTH = 9
 SEVENTEEN_BYTE_MESSAGE_LENGTH = 17
@@ -840,6 +844,8 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             len(data) == IAM_T1_STATE_NOTIFY_LENGTH
             and bytes(data[1:3]) == IAM_T1_NOTIFY_STATE_PREFIX
         ):
+            co2_calibration = -data[5] if data[4] else data[5]
+            self.update_sensor("co2_calibration", None, co2_calibration)
             in_f = data[10] & 0xF
             unit = Units.TEMP_FAHRENHEIT if in_f else Units.TEMP_CELSIUS
             _LOGGER.debug("IAM-T1 unit: %s (%s)", unit, self._device_data)
@@ -1233,13 +1239,13 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         return await client.read_gatt_char(char)
 
     async def _async_request_iam_t1(
-        self, client: BleakClientWithServiceCache, interval_code: int | None = None
+        self, client: BleakClientWithServiceCache, change: bytes | None = None
     ) -> bytes:
         """Request the IAM-T1's telemetry; the answer ends with its unit frame.
 
-        With an interval code, the device's interval frame is then written back
-        with that code. The device keeps the change only if the connection stays
-        up until it echoes the new frame.
+        With a change (command, length and new start of the payload), the
+        device's own frame is then written back with it. The device keeps the
+        change only if the connection stays up until it echoes the new frame.
         """
         frames: list[bytes] = []
         partial_frame = bytearray()
@@ -1258,8 +1264,8 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         await client.start_notify(IAM_T1_NOTIFY_UUID, _on_notify)
         await client.write_gatt_char(IAM_T1_WRITE_UUID, IAM_T1_REQUEST, response=True)
         await self._async_wait_iam_t1(answered, "answer")
-        if interval_code is not None:
-            new_frame = self._iam_t1_interval_frame(frames, interval_code)
+        if change is not None:
+            new_frame = self._changed_iam_t1_frame(frames, change)
             await client.write_gatt_char(IAM_T1_WRITE_UUID, new_frame, response=True)
             await self._async_wait_iam_t1(echoed, "confirmation")
         return b"".join(frames)
@@ -1273,18 +1279,15 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             msg = f"No {what} from {self.name} within {IAM_T1_POLL_TIMEOUT}s"
             raise BleakError(msg) from err
 
-    def _iam_t1_interval_frame(self, frames: list[bytes], code: int) -> bytes:
-        """Return the IAM-T1's own interval frame with a new interval code."""
+    def _changed_iam_t1_frame(self, frames: list[bytes], change: bytes) -> bytes:
+        """Return the IAM-T1's own settings frame with a change."""
         for frame in frames:
-            if (
-                len(frame) == IAM_T1_INTERVAL_NOTIFY_LENGTH
-                and frame[1:3] == IAM_T1_NOTIFY_INTERVAL_PREFIX
-            ):
+            if frame[1:4] == change[:3]:
                 new_frame = bytearray(frame)
-                new_frame[4] = code
+                new_frame[1 : 1 + len(change)] = change
                 new_frame[-1] = sum(new_frame[:-1]) & 0xFF
                 return bytes(new_frame)
-        msg = f"No sampling interval from {self.name}"
+        msg = f"No settings to change from {self.name}"
         raise BleakError(msg)
 
     async def _async_read_int_11i_b(
@@ -1356,9 +1359,34 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         if self._device_type is not Model.IAM_T1 or minutes not in codes:
             msg = f"Cannot set a {minutes} min sampling interval on {self.name}"
             raise ValueError(msg)
-        payload = await async_connect_action(
+        return await self._async_change_iam_t1(
             ble_device,
-            lambda client: self._async_request_iam_t1(client, codes[minutes]),
+            IAM_T1_NOTIFY_INTERVAL_PREFIX
+            + bytes([IAM_T1_INTERVAL_NOTIFY_LENGTH, codes[minutes]]),
+        )
+
+    async def async_set_co2_calibration(
+        self, ble_device: BLEDevice, offset: int
+    ) -> SensorUpdate:
+        """Set the IAM-T1's CO2 calibration offset, in ppm."""
+        if (
+            self._device_type is not Model.IAM_T1
+            or abs(offset) > IAM_T1_MAX_CO2_CALIBRATION
+        ):
+            msg = f"Cannot set a {offset} ppm CO2 calibration on {self.name}"
+            raise ValueError(msg)
+        return await self._async_change_iam_t1(
+            ble_device,
+            IAM_T1_NOTIFY_STATE_PREFIX
+            + bytes([IAM_T1_STATE_NOTIFY_LENGTH, offset < 0, abs(offset)]),
+        )
+
+    async def _async_change_iam_t1(
+        self, ble_device: BLEDevice, change: bytes
+    ) -> SensorUpdate:
+        """Change a setting of the IAM-T1."""
+        payload = await async_connect_action(
+            ble_device, lambda client: self._async_request_iam_t1(client, change)
         )
         if TYPE_CHECKING:
             assert payload is not None
